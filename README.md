@@ -23,8 +23,12 @@ Then open the printed address. It also works on GitHub Pages. On a phone, use "A
 - Quick add (calories only), custom foods, recent foods, copy the day before
 - Exercise log with calorie estimates
 - 7-day progress and logging streak
+- Weight log with a trend chart
+- Water tracker (tap glasses to fill them)
+- Saved meals: save a meal's foods and add them all again with one tap
+- Sync across devices through a private GitHub Gist in your own account (Goals → Sync)
 - Goal calculator (Mifflin-St Jeor)
-- Data is saved on your device (localStorage), with export and import
+- Data is saved on your device (localStorage), with export and import. Your sync token is stored only on the device and is never uploaded
 
 ## USDA API key (optional)
 Search works out of the box with USDA's shared `DEMO_KEY` (about 30 searches an hour).

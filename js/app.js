@@ -1,30 +1,62 @@
 import { searchCommon, searchUsda, searchOff, lookupBarcode, searchFoodList, gramServings } from "./api.js";
+import { META_KEYS, mergeStates, whoAmI, findOrCreateGist, readGist, writeGist } from "./sync.js";
 
 // ===================== Storage =====================
 const STORE_KEY = "floppy:v1";
+const SYNC_KEY = "floppy:sync"; // kept separate so the GitHub token is never uploaded
 const MEALS = ["Breakfast", "Lunch", "Dinner", "Snacks"];
 
 const defaults = () => ({
-  goals: { cal: 2000, carbsPct: 50, fatPct: 30, proteinPct: 20 },
+  goals: { cal: 2000, carbsPct: 50, fatPct: 30, proteinPct: 20, water: 8 },
   profile: { sex: "female", age: 30, ft: 5, inch: 6, lb: 160, activity: 1.375, rate: -0.5 },
   settings: { usdaKey: "" },
   days: {},
+  weights: {},
   recent: [],
   custom: [],
+  savedMeals: [],
+  metaU: 0,
 });
 
+function normalize(saved) {
+  const d = defaults();
+  if (!saved || typeof saved !== "object") return d;
+  return {
+    ...d, ...saved,
+    goals: { ...d.goals, ...saved.goals },
+    profile: { ...d.profile, ...saved.profile },
+    settings: { ...d.settings, ...saved.settings },
+    days: saved.days || {}, weights: saved.weights || {},
+    recent: saved.recent || [], custom: saved.custom || [], savedMeals: saved.savedMeals || [],
+  };
+}
 function load() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(STORE_KEY));
-    if (saved) {
-      const d = defaults();
-      return { ...d, ...saved, goals: { ...d.goals, ...saved.goals }, profile: { ...d.profile, ...saved.profile }, settings: { ...d.settings, ...saved.settings } };
-    }
-  } catch (e) { /* fall through */ }
-  return defaults();
+  try { return normalize(JSON.parse(localStorage.getItem(STORE_KEY))); } catch (e) { return defaults(); }
 }
 let state = load();
-const save = () => localStorage.setItem(STORE_KEY, JSON.stringify(state));
+
+// Each day gets an "updated at" time (u) whenever it changes, and so do
+// goals/settings/saved meals (metaU). Sync uses these to keep the newest copy.
+const dayJson = (d) => { const { u, ...rest } = d; return JSON.stringify(rest); };
+const metaJson = (st) => JSON.stringify(META_KEYS.map((k) => st[k]));
+let hashes;
+function rehash() {
+  hashes = { meta: metaJson(state), days: {} };
+  for (const [k, d] of Object.entries(state.days)) hashes.days[k] = dayJson(d);
+}
+rehash();
+
+function save() {
+  const now = Date.now();
+  for (const [k, d] of Object.entries(state.days)) {
+    const h = dayJson(d);
+    if (hashes.days[k] !== h) { d.u = now; hashes.days[k] = h; }
+  }
+  const m = metaJson(state);
+  if (m !== hashes.meta) { state.metaU = now; hashes.meta = m; }
+  localStorage.setItem(STORE_KEY, JSON.stringify(state));
+  scheduleSync();
+}
 
 // ===================== Helpers =====================
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -161,7 +193,7 @@ function renderDiary() {
     const entries = day.entries.filter((e) => e.meal === meal);
     const kcal = entries.reduce((a, e) => a + (entryNutrients(e).cal || 0), 0);
     return `<div class="card meal">
-      <div class="meal-head"><h3>${meal}</h3><span class="kcal">${r0(kcal)}</span></div>
+      <div class="meal-head"><h3>${meal}</h3>${entries.length ? `<button class="mini-btn" data-save-meal="${meal}">Save meal</button>` : ""}<span class="kcal">${r0(kcal)}</span></div>
       ${entries.map((e) => {
         const s = e.food.servings[e.s] || e.food.servings[0];
         const sub = [e.food.brand, `${qtyText(e.qty)} × ${s.label}`].filter(Boolean).join(", ");
@@ -180,6 +212,21 @@ function renderDiary() {
       <span class="row-main"><span class="row-title">${esc(x.name)}</span><span class="row-sub">${x.min ? esc(x.min) + " minutes" : ""}</span></span>
       <span class="row-kcal">${r0(x.cal)}</span></button>`).join("")}
     <button class="add-btn" data-add-ex>+ Add exercise</button>
+  </div>`;
+
+  const water = day.water || 0;
+  const waterGoal = Math.max(1, state.goals.water || 8);
+  const cups = Math.min(16, Math.max(waterGoal, water));
+  const waterHtml = `<div class="card water">
+    <div class="meal-head"><h3>Water</h3><span class="kcal">${water} / ${waterGoal} cups</span></div>
+    <div class="cups" role="group" aria-label="Water cups">
+      ${Array.from({ length: cups }, (_, i) => `<button class="cup ${i < water ? "full" : ""}" data-cup="${i}" aria-label="${i < water ? "Remove" : "Add"} cup ${i + 1}" aria-pressed="${i < water}"></button>`).join("")}
+    </div>
+    <div class="water-btns">
+      <button class="mini-btn" data-water="-1" ${water ? "" : "disabled"}>− 1 cup</button>
+      <span class="muted">${water >= waterGoal ? "Goal reached 💧" : "Tap a glass to fill it"}</span>
+      <button class="mini-btn" data-water="1">+ 1 cup</button>
+    </div>
   </div>`;
 
   const f = t.food;
@@ -202,6 +249,7 @@ function renderDiary() {
     </div>
     ${mealHtml}
     ${exHtml}
+    ${waterHtml}
     <details class="card totals">
       <summary>Nutrition totals for the day</summary>
       <table>
@@ -230,6 +278,19 @@ $("#view-diary").addEventListener("click", (e) => {
   if (row) {
     const entry = getDay(currentDay).entries.find((x) => x.id === row.dataset.entry);
     if (entry) openFood(entry.food, { entry });
+    return;
+  }
+  const saveMeal = e.target.closest("[data-save-meal]");
+  if (saveMeal) return openSaveMeal(saveMeal.dataset.saveMeal);
+  const cup = e.target.closest("[data-cup]");
+  const wbtn = e.target.closest("[data-water]");
+  if (cup || wbtn) {
+    const day = getDay(currentDay, true);
+    const cur = day.water || 0;
+    if (cup) { const i = +cup.dataset.cup; day.water = i < cur ? i : i + 1; }
+    else day.water = Math.max(0, cur + +wbtn.dataset.water);
+    save();
+    renderDiary();
     return;
   }
   if (e.target.closest("[data-add-ex]")) return openExercise();
@@ -287,6 +348,7 @@ function openSearch(meal) {
     const recent = state.recent.slice(0, 25);
     recent.forEach((r) => foodsByKey.set(r.food.key, r.food));
     let html = "";
+    if (state.savedMeals.length) html += section("My meals", state.savedMeals.map(mealRowHtml).join(""));
     if (recent.length) {
       html += section("Recent", recent.map((r) => foodRowHtml(r.food, r.s, r.qty)).join(""));
     }
@@ -302,7 +364,9 @@ function openSearch(meal) {
 
     const mine = searchFoodList(state.custom, q);
     const common = searchCommon(q);
+    const meals = searchFoodList(state.savedMeals, q);
     results.innerHTML =
+      (meals.length ? section("My meals", meals.map(mealRowHtml).join("")) : "") +
       (mine.length ? section("My foods", listHtml(mine)) : "") +
       (common.length ? section("Common foods", listHtml(common)) : "") +
       section("USDA food database", `<div class="loading">Searching…</div>`, "usdaSec") +
@@ -348,6 +412,20 @@ function openSearch(meal) {
   });
 
   results.addEventListener("click", (e) => {
+    const quickMeal = e.target.closest("[data-quick-meal]");
+    if (quickMeal) {
+      const sm = state.savedMeals.find((x) => x.id === quickMeal.dataset.quickMeal);
+      addSavedMeal(sm, meal);
+      quickMeal.textContent = "✓";
+      quickMeal.classList.add("done");
+      return;
+    }
+    const mealRow = e.target.closest("[data-meal-id]");
+    if (mealRow) {
+      const sm = state.savedMeals.find((x) => x.id === mealRow.dataset.mealId);
+      if (sm) openSavedMeal(sm, meal, sheet);
+      return;
+    }
     const quick = e.target.closest("[data-quick]");
     if (quick) {
       const food = foodsByKey.get(quick.dataset.quick);
@@ -375,6 +453,74 @@ function openSearch(meal) {
 
   showEmpty();
   setTimeout(() => input.focus(), 250);
+}
+
+// ===================== Saved meals =====================
+const mealKcal = (sm) => sm.items.reduce((a, it) => a + (entryNutrients(it).cal || 0), 0);
+
+function mealRowHtml(sm) {
+  return `<div class="row result" data-meal-id="${esc(sm.id)}">
+    <span class="row-main"><span class="row-title">🍽️ ${esc(sm.name)}</span><span class="row-sub">${sm.items.length} item${sm.items.length === 1 ? "" : "s"}: ${esc(sm.items.map((i) => i.food.name).join(" · "))}</span></span>
+    <span class="row-kcal">${r0(mealKcal(sm))}<small>cal</small></span>
+    <button class="plus" aria-label="Add meal ${esc(sm.name)}" data-quick-meal="${esc(sm.id)}">+</button>
+  </div>`;
+}
+
+function addSavedMeal(sm, meal) {
+  const day = getDay(currentDay, true);
+  for (const it of sm.items) {
+    day.entries.push({ id: uid(), meal, food: it.food, s: it.s, qty: it.qty });
+    rememberRecent(it.food, it.s, it.qty);
+  }
+  save();
+  renderAll();
+  toast(`Added “${sm.name}” to ${meal}`);
+}
+
+function openSaveMeal(meal) {
+  const items = getDay(currentDay).entries.filter((e) => e.meal === meal).map(({ food, s, qty }) => ({ food, s, qty }));
+  const sheet = openSheet(`
+    ${sheetHeader("Save meal", `<button class="link-btn strong" id="smSave">Save</button>`)}
+    <p class="hint">Save these ${items.length} foods together so you can add them all with one tap next time.</p>
+    <div class="form card-lite">
+      <label class="field"><span>Meal name</span><input id="smName" type="text" placeholder="e.g. My usual breakfast" value="My ${meal.toLowerCase()}"></label>
+    </div>
+    <div class="section list-card">${items.map((it) => `<div class="row"><span class="row-main"><span class="row-title">${esc(it.food.name)}</span><span class="row-sub">${qtyText(it.qty)} × ${esc((it.food.servings[it.s] || it.food.servings[0]).label)}</span></span><span class="row-kcal">${r0(entryNutrients(it).cal)}</span></div>`).join("")}</div>
+  `);
+  const name = $("#smName", sheet);
+  setTimeout(() => { name.focus(); name.select(); }, 250);
+  const doSave = () => {
+    const n = name.value.trim();
+    if (!n) return toast("Give the meal a name");
+    state.savedMeals.unshift({ id: uid(), name: n, items });
+    save();
+    sheet._close();
+    toast(`Saved “${n}”. Find it under My meals when you add food.`);
+  };
+  $("#smSave", sheet).addEventListener("click", doSave);
+  name.addEventListener("keydown", (e) => { if (e.key === "Enter") doSave(); });
+}
+
+function openSavedMeal(sm, meal, parent) {
+  const total = sumNutrients(sm.items.map(entryNutrients));
+  const sheet = openSheet(`
+    ${sheetHeader(sm.name, `<button class="link-btn strong" id="smAdd">Add</button>`)}
+    <div class="section list-card">${sm.items.map((it) => `<div class="row"><span class="row-main"><span class="row-title">${esc(it.food.name)}</span><span class="row-sub">${qtyText(it.qty)} × ${esc((it.food.servings[it.s] || it.food.servings[0]).label)}</span></span><span class="row-kcal">${r0(entryNutrients(it).cal)}</span></div>`).join("")}</div>
+    ${macroDonut(total)}
+    <button class="primary-btn" id="smAdd2">Add all to ${esc(meal)}</button>
+    <button class="danger-btn" id="smDel">Delete saved meal</button>
+  `);
+  const add = () => { addSavedMeal(sm, meal); sheet._close(); parent?._close(); };
+  $("#smAdd", sheet).addEventListener("click", add);
+  $("#smAdd2", sheet).addEventListener("click", add);
+  $("#smDel", sheet).addEventListener("click", () => {
+    if (!confirm(`Delete the saved meal “${sm.name}”? Foods already in your diary stay.`)) return;
+    state.savedMeals = state.savedMeals.filter((x) => x.id !== sm.id);
+    save();
+    sheet._close();
+    parent?._close();
+    toast("Saved meal deleted");
+  });
 }
 
 function addEntry(food, meal, s, qty) {
@@ -772,11 +918,35 @@ function renderProgress() {
   while (getDay(k).entries.length) { streak++; k = shiftKey(k, -1); }
 
   const goalPct = (state.goals.cal / max) * 100;
+  const weights = weightList();
+  const latestW = weights[weights.length - 1];
+  const firstW = weights[0];
+  const change = latestW && firstW ? latestW.lb - firstW.lb : 0;
+  const shortDate = (k) => parseKey(k).toLocaleDateString(undefined, { month: "short", day: "numeric" });
   $("#view-progress").innerHTML = `
     <div class="stat-grid">
       <div class="card stat"><b>${streak}</b><span>day streak 🔥</span></div>
       <div class="card stat"><b>${r0(avg)}</b><span>avg cal (logged days)</span></div>
       <div class="card stat"><b>${logged.filter((r) => r.food.cal <= state.goals.cal + r.exercise).length}/${logged.length}</b><span>days under goal</span></div>
+    </div>
+    <div class="card">
+      <h3 class="card-title">Weight</h3>
+      <div class="weight-log">
+        <input id="wDate" type="date" value="${t}" max="${t}" aria-label="Date">
+        <input id="wLb" type="text" inputmode="decimal" placeholder="lb" value="${latestW ? latestW.lb : ""}" aria-label="Weight in pounds">
+        <button class="primary-btn" id="wLog">Log</button>
+      </div>
+      ${weights.length ? `
+        <p class="weight-summary"><b>${latestW.lb} lb</b> on ${shortDate(latestW.k)}${weights.length > 1 ? ` · <span class="${change <= 0 ? "down" : "up"}">${change > 0 ? "+" : change < 0 ? "−" : "±"}${r1(Math.abs(change))} lb</span> since ${shortDate(firstW.k)}` : ""}</p>
+        <div class="chart-wrap" id="wChart"></div>
+        <details class="weight-table">
+          <summary>All entries (${weights.length})</summary>
+          ${weights.slice().reverse().map((w, i, arr) => {
+            const prev = arr[i + 1];
+            const d = prev ? w.lb - prev.lb : null;
+            return `<div class="row"><span class="row-main"><span class="row-title">${shortDate(w.k)}, ${parseKey(w.k).getFullYear()}</span>${d != null ? `<span class="row-sub">${d > 0 ? "+" : d < 0 ? "−" : "±"}${r1(Math.abs(d))} lb</span>` : ""}</span><span class="row-kcal">${w.lb} lb</span><button class="x-btn" data-wdel="${w.k}" aria-label="Delete weight for ${shortDate(w.k)}">×</button></div>`;
+          }).join("")}
+        </details>` : `<p class="hint">Log your weight to see your trend here. Once a week is plenty.</p>`}
     </div>
     <div class="card">
       <h3 class="card-title">Last 7 days</h3>
@@ -794,11 +964,104 @@ function renderProgress() {
       <p class="hint">The line marks your goal of ${r0(state.goals.cal)} cal. Tap a day to open it.</p>
     </div>
   `;
+  if (weights.length) drawWeightChart($("#wChart"), weights.slice(-90));
 }
+
+// ===================== Weight =====================
+function weightList() {
+  return Object.entries(state.weights)
+    .filter(([, w]) => w && w.lb != null)
+    .map(([k, w]) => ({ k, lb: w.lb }))
+    .sort((a, b) => (a.k < b.k ? -1 : 1));
+}
+
+function logWeight() {
+  const lb = num($("#wLb").value, NaN);
+  const k = $("#wDate").value || todayKey();
+  if (!Number.isFinite(lb) || lb < 50 || lb > 1000) return toast("Enter your weight in pounds");
+  state.weights[k] = { lb: r1(lb), u: Date.now() };
+  const latest = weightList().pop();
+  if (latest) state.profile.lb = latest.lb; // keeps the goal calculator and exercise estimates current
+  save();
+  renderAll();
+  toast(`Logged ${r1(lb)} lb`);
+}
+
+function niceStep(range) {
+  for (const s of [0.5, 1, 2, 5, 10, 20, 50]) if (range / s <= 4) return s;
+  return 100;
+}
+
+// Single-series line chart: 2px line, 8px markers with a surface ring, light grid,
+// last value labeled directly, crosshair + tooltip on hover/touch.
+function drawWeightChart(el, pts) {
+  const W = Math.max(260, el.clientWidth || ($("main").clientWidth - 52));
+  const H = 190, L = 40, R = 58, T = 14, B = 26;
+  const t0 = parseKey(pts[0].k).getTime(), t1 = parseKey(pts[pts.length - 1].k).getTime();
+  const lbs = pts.map((p) => p.lb);
+  let lo = Math.min(...lbs), hi = Math.max(...lbs);
+  const step = niceStep(Math.max(2, hi - lo));
+  lo = Math.floor((lo - step * 0.25) / step) * step;
+  hi = Math.ceil((hi + step * 0.25) / step) * step;
+  const x = (k) => (t1 === t0 ? L + (W - L - R) / 2 : L + ((parseKey(k).getTime() - t0) / (t1 - t0)) * (W - L - R));
+  const y = (lb) => T + (1 - (lb - lo) / (hi - lo)) * (H - T - B);
+  const fmt = (k) => parseKey(k).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+
+  let grid = "";
+  for (let v = lo; v <= hi + 1e-9; v += step) {
+    grid += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" class="c-grid"/><text x="${L - 6}" y="${y(v) + 4}" class="c-axis" text-anchor="end">${r1(v)}</text>`;
+  }
+  const xLabels = pts.length > 1
+    ? `<text x="${L}" y="${H - 6}" class="c-axis">${fmt(pts[0].k)}</text><text x="${W - R}" y="${H - 6}" class="c-axis" text-anchor="end">${fmt(pts[pts.length - 1].k)}</text>`
+    : `<text x="${x(pts[0].k)}" y="${H - 6}" class="c-axis" text-anchor="middle">${fmt(pts[0].k)}</text>`;
+  const path = pts.map((p, i) => `${i ? "L" : "M"}${x(p.k).toFixed(1)},${y(p.lb).toFixed(1)}`).join("");
+  const showMarkers = pts.length <= 30;
+  const last = pts[pts.length - 1];
+
+  el.innerHTML = `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Weight over time, from ${pts[0].lb} to ${last.lb} lb">
+    ${grid}${xLabels}
+    <path d="${path}" class="c-line"/>
+    ${showMarkers ? pts.map((p) => `<circle cx="${x(p.k)}" cy="${y(p.lb)}" r="4" class="c-dot"/>`).join("") : `<circle cx="${x(last.k)}" cy="${y(last.lb)}" r="4" class="c-dot"/>`}
+    <text x="${x(last.k) + 9}" y="${y(last.lb) + 4}" class="c-label">${last.lb} lb</text>
+    <line class="c-cross" y1="${T}" y2="${H - B}" visibility="hidden"/>
+    <circle class="c-hover" r="5" visibility="hidden"/>
+    <rect x="${L - 10}" y="0" width="${W - L - R + 20}" height="${H}" fill="transparent" class="c-hit"/>
+  </svg><div class="c-tip" hidden></div>`;
+
+  const svg = el.querySelector("svg"), cross = el.querySelector(".c-cross"), hov = el.querySelector(".c-hover"), tip = el.querySelector(".c-tip");
+  const show = (ev) => {
+    const rect = svg.getBoundingClientRect();
+    const mx = ev.clientX - rect.left;
+    let best = pts[0];
+    for (const p of pts) if (Math.abs(x(p.k) - mx) < Math.abs(x(best.k) - mx)) best = p;
+    const bx = x(best.k), by = y(best.lb);
+    cross.setAttribute("x1", bx); cross.setAttribute("x2", bx); cross.setAttribute("visibility", "visible");
+    hov.setAttribute("cx", bx); hov.setAttribute("cy", by); hov.setAttribute("visibility", "visible");
+    tip.hidden = false;
+    tip.innerHTML = `<b>${best.lb} lb</b><span>${fmt(best.k)}</span>`;
+    const tw = tip.offsetWidth;
+    tip.style.left = Math.min(W - tw, Math.max(0, bx - tw / 2)) + "px";
+    tip.style.top = Math.max(0, by - 52) + "px";
+  };
+  const hide = () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); hov.setAttribute("visibility", "hidden"); };
+  svg.addEventListener("pointermove", show);
+  svg.addEventListener("pointerdown", show);
+  svg.addEventListener("pointerleave", hide);
+}
+
 $("#view-progress").addEventListener("click", (e) => {
+  if (e.target.id === "wLog") return logWeight();
+  const del = e.target.closest("[data-wdel]");
+  if (del) {
+    state.weights[del.dataset.wdel] = { lb: null, u: Date.now() }; // kept as a marker so sync deletes it everywhere
+    save();
+    renderAll();
+    return toast("Weight entry deleted");
+  }
   const row = e.target.closest("[data-day]");
   if (row) { currentDay = row.dataset.day; showView("diary"); renderAll(); }
 });
+$("#view-progress").addEventListener("keydown", (e) => { if (e.target.id === "wLb" && e.key === "Enter") logWeight(); });
 
 // ===================== Goals view =====================
 function calcGoal(p) {
@@ -822,6 +1085,7 @@ function renderGoals() {
         <label class="field"><span>Carbs %</span><input data-goal="carbsPct" type="text" inputmode="numeric" value="${g.carbsPct}"><em data-mg="c">${r0(mg.c)} g</em></label>
         <label class="field"><span>Fat %</span><input data-goal="fatPct" type="text" inputmode="numeric" value="${g.fatPct}"><em data-mg="f">${r0(mg.f)} g</em></label>
         <label class="field"><span>Protein %</span><input data-goal="proteinPct" type="text" inputmode="numeric" value="${g.proteinPct}"><em data-mg="p">${r0(mg.p)} g</em></label>
+        <label class="field"><span>Water (cups)</span><input data-goal="water" type="text" inputmode="numeric" value="${g.water}"></label>
       </div>
       <p class="warn" id="macroWarn" ${sumPct === 100 ? "hidden" : ""}>Your macro percentages add up to <span>${sumPct}</span>%. They should add up to 100%.</p>
     </div>
@@ -863,8 +1127,13 @@ function renderGoals() {
     </div>
 
     <div class="card">
+      <h3 class="card-title">Sync across devices</h3>
+      <div id="syncBox">${syncBoxHtml()}</div>
+    </div>
+
+    <div class="card">
       <h3 class="card-title">Your data</h3>
-      <p class="hint">Everything is saved on this device only.</p>
+      <p class="hint">${syncCfg ? "Saved on this device and synced to your GitHub account." : "Everything is saved on this device only."}</p>
       <div class="btn-row">
         <button class="ghost-btn" id="exportData">Export backup</button>
         <label class="ghost-btn">Import backup<input id="importData" type="file" accept="application/json" hidden></label>
@@ -906,7 +1175,7 @@ $("#view-goals").addEventListener("change", (e) => {
       try {
         const data = JSON.parse(txt);
         if (!data.days) throw new Error();
-        state = { ...defaults(), ...data };
+        state = normalize(data);
         save();
         renderAll();
         toast("Backup restored");
@@ -925,6 +1194,12 @@ $("#view-goals").addEventListener("click", (e) => {
     save();
     renderAll();
     toast(`Goal set to ${state.goals.cal} cal`);
+  } else if (e.target.id === "syncConnect") {
+    connectSync($("#syncToken").value.trim());
+  } else if (e.target.id === "syncNow") {
+    runSync();
+  } else if (e.target.id === "syncOff") {
+    if (confirm("Turn off sync on this device? Your data stays here and on your other devices.")) { disconnectSync(); toast("Sync turned off"); }
   } else if (e.target.id === "exportData") {
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
@@ -933,14 +1208,139 @@ $("#view-goals").addEventListener("click", (e) => {
     a.click();
     URL.revokeObjectURL(a.href);
   } else if (e.target.id === "resetData") {
-    if (confirm("Erase all your food logs, goals and custom foods? This can't be undone.")) {
+    if (confirm("Erase all your food logs, goals and custom foods on this device? This can't be undone." + (syncCfg ? " Sync will be turned off first, so your other devices keep their data." : ""))) {
+      disconnectSync();
       state = defaults();
+      rehash();
       save();
       renderAll();
       toast("All data erased");
     }
   }
 });
+
+// ===================== Sync =====================
+let syncCfg = (() => { try { return JSON.parse(localStorage.getItem(SYNC_KEY)); } catch { return null; } })();
+let syncTimer, syncPending = false, syncRunning = null, syncQueued = false, syncError = "", syncBusyMsg = "";
+const saveSyncCfg = () => (syncCfg ? localStorage.setItem(SYNC_KEY, JSON.stringify(syncCfg)) : localStorage.removeItem(SYNC_KEY));
+
+function ago(ms) {
+  const s = Math.round((Date.now() - ms) / 1000);
+  if (s < 45) return "just now";
+  if (s < 3600) return Math.round(s / 60) + " min ago";
+  if (s < 86400) return Math.round(s / 3600) + " hr ago";
+  return new Date(ms).toLocaleDateString();
+}
+
+function syncBoxHtml() {
+  if (!syncCfg) {
+    return `<p class="hint">Log on your phone and see it on your tablet or computer. Your data is saved to a private file in <b>your own GitHub account</b>. You need a free GitHub account.</p>
+      <ol class="steps">
+        <li>Open <a href="https://github.com/settings/tokens/new?scopes=gist&description=Floppy%20calorie%20tracker%20sync" target="_blank" rel="noopener">this GitHub page</a> (sign in if asked). The “gist” box is already ticked.</li>
+        <li>Under <b>Expiration</b>, choose <b>No expiration</b> (or a long time).</li>
+        <li>Scroll down, tap <b>Generate token</b>, and copy the code it shows (starts with <code>ghp_</code>).</li>
+        <li>Paste it below. Do the same on each device (you can reuse the same code).</li>
+      </ol>
+      <div class="form"><label class="field col"><span>GitHub token</span><input id="syncToken" type="password" autocomplete="off" spellcheck="false" placeholder="ghp_…"></label></div>
+      <button class="primary-btn" id="syncConnect">Turn on sync</button>
+      <p class="hint" id="syncStatus">${esc(syncBusyMsg || syncError)}</p>`;
+  }
+  const status = syncBusyMsg || (syncError ? "⚠️ " + syncError : syncCfg.last ? "✓ Synced " + ago(syncCfg.last) : "Not synced yet");
+  return `<p class="sync-on">Sync is on${syncCfg.login ? ` for <b>${esc(syncCfg.login)}</b>` : ""}.</p>
+    <p class="hint" id="syncStatus">${esc(status)}</p>
+    <div class="btn-row"><button class="ghost-btn" id="syncNow">Sync now</button><button class="ghost-btn" id="syncOff">Turn off</button></div>`;
+}
+function updateSyncBox() {
+  const box = $("#syncBox");
+  if (!box) return;
+  const typing = document.activeElement && document.activeElement.id === "syncToken";
+  if (typing) { const st = $("#syncStatus"); if (st) st.textContent = syncBusyMsg || syncError; return; }
+  box.innerHTML = syncBoxHtml();
+}
+
+async function connectSync(token) {
+  if (!token) return toast("Paste your GitHub token first");
+  syncError = "";
+  syncBusyMsg = "Connecting to GitHub…";
+  updateSyncBox();
+  try {
+    const login = await whoAmI(token);
+    syncBusyMsg = "Setting up your sync file…";
+    updateSyncBox();
+    const { id } = await findOrCreateGist(token, state);
+    syncCfg = { token, gistId: id, login, last: 0 };
+    saveSyncCfg();
+    syncBusyMsg = "";
+    updateSyncBox();
+    await runSync();
+    if (!syncError) toast("Sync is on");
+  } catch (e) {
+    syncBusyMsg = "";
+    syncError = e.message || "Couldn't connect";
+    updateSyncBox();
+  }
+}
+
+function disconnectSync() {
+  clearTimeout(syncTimer);
+  syncCfg = null;
+  syncError = "";
+  saveSyncCfg();
+  updateSyncBox();
+}
+
+function scheduleSync(delay = 2000) {
+  if (!syncCfg) return;
+  clearTimeout(syncTimer);
+  syncPending = true;
+  syncTimer = setTimeout(runSync, delay);
+}
+
+// Download the other devices' changes, merge, then upload the result.
+async function runSync() {
+  if (!syncCfg) return;
+  if (syncRunning) { syncQueued = true; return syncRunning; }
+  clearTimeout(syncTimer);
+  syncPending = false;
+  syncRunning = (async () => {
+    const cfg = syncCfg;
+    try {
+      syncBusyMsg = "Syncing…";
+      updateSyncBox();
+      const remote = await readGist(cfg.token, cfg.gistId);
+      const before = JSON.stringify(state);
+      const merged = remote ? normalize(mergeStates(state, normalize(remote))) : state;
+      if (syncCfg !== cfg) return; // turned off meanwhile
+      if (JSON.stringify(merged) !== before) {
+        state = merged;
+        rehash();
+        localStorage.setItem(STORE_KEY, JSON.stringify(state));
+        renderDiary();
+        renderProgress();
+        if (!$("#view-goals").contains(document.activeElement)) renderGoals();
+      }
+      if (!remote || JSON.stringify(state) !== JSON.stringify(normalize(remote))) await writeGist(cfg.token, cfg.gistId, state);
+      cfg.last = Date.now();
+      syncError = "";
+      saveSyncCfg();
+    } catch (e) {
+      syncError = e instanceof TypeError ? "Offline. Will try again later." : e.message || "Sync failed";
+    } finally {
+      syncBusyMsg = "";
+      syncRunning = null;
+      updateSyncBox();
+      if (syncQueued) { syncQueued = false; scheduleSync(300); }
+    }
+  })();
+  return syncRunning;
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!syncCfg) return;
+  if (document.visibilityState === "visible") runSync();
+  else if (syncPending) runSync(); // leaving the app with unsynced changes: send them now
+});
+setInterval(() => { if (syncCfg && document.visibilityState === "visible") { if (!syncRunning) updateSyncBox(); } }, 30000);
 
 // ===================== Navigation =====================
 function showView(name) {
@@ -963,6 +1363,9 @@ function renderAll() {
   renderGoals();
 }
 renderAll();
+if (syncCfg) runSync();
+let resizeTimer;
+window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(renderProgress, 200); });
 
 // For tests / debugging in the console.
-window.floppy = { get state() { return state; }, gramServings };
+window.floppy = { get state() { return state; }, gramServings, runSync };
