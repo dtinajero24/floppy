@@ -31,6 +31,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html { -webkit-text-size-adjust: 100%; }
 body {
   margin: 0;
@@ -123,7 +124,7 @@ main { max-width: 640px; margin: 0 auto; padding: 12px; }
 .primary-btn:active { background: var(--brand-dark); }
 .danger-btn { background: none; color: var(--bad); margin-top: 8px; }
 .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.sheet .primary-btn { width: auto; margin: 0 12px 12px; }
+.sheet .primary-btn { width: calc(100% - 24px); margin: 0 12px 12px; }
 
 /* Tab bar */
 .tabbar {
@@ -233,7 +234,6 @@ main { max-width: 640px; margin: 0 auto; padding: 12px; }
 .nf-row.indent { padding-left: 18px; }
 .nf-cal { font-size: 22px; border-bottom: 4px solid var(--text); }
 
-video { display: block; width: calc(100% - 24px); margin: 0 12px 12px; border-radius: var(--radius); background: #000; }
 
 /* Progress */
 .stat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
@@ -257,3 +257,14 @@ video { display: block; width: calc(100% - 24px); margin: 0 12px 12px; border-ra
   transition: opacity .2s, transform .2s; max-width: 90vw; text-align: center;
 }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+/* Barcode scanner */
+.scanner { position: relative; margin: 12px; border-radius: var(--radius); overflow: hidden; background: #000; aspect-ratio: 4 / 3; }
+.scanner[hidden] { display: none; }
+.scanner video { width: 100%; height: 100%; object-fit: cover; margin: 0; border-radius: 0; }
+.scan-frame { position: absolute; left: 10%; right: 10%; top: 30%; bottom: 30%; border: 3px solid rgba(255,255,255,.9); border-radius: 12px; box-shadow: 0 0 0 999px rgba(0,0,0,.35); overflow: hidden; }
+.scan-line { position: absolute; left: 0; right: 0; height: 2px; background: #ff4d4d; box-shadow: 0 0 8px #ff4d4d; animation: scanline 1.6s ease-in-out infinite alternate; }
+@keyframes scanline { from { top: 8%; } to { top: 92%; } }
+.scan-status { position: absolute; left: 0; right: 0; bottom: 10px; text-align: center; color: #fff; font-weight: 600; font-size: 14px; text-shadow: 0 1px 3px rgba(0,0,0,.8); }
+.scan-retry { width: calc(100% - 24px); margin: 12px; }
+.hint.center { text-align: center; }

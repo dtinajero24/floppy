@@ -16,7 +16,7 @@ Then open the printed address. It also works on GitHub Pages. On a phone, use "A
   - ~130 built-in common foods (instant, works offline)
   - USDA FoodData Central (generic and branded US foods)
   - Open Food Facts (packaged and brand-name foods worldwide)
-- **Barcode lookup**: type the number, or scan with the camera (Chrome/Android)
+- **Barcode scanning** with the phone camera (iPhone and Android), or type the number
 - Breakfast / Lunch / Dinner / Snacks diary with serving sizes and quantities
 - Calories remaining = Goal − Food + Exercise, plus carb, fat and protein bars
 - Nutrition Facts label for every food
@@ -29,3 +29,6 @@ Then open the printed address. It also works on GitHub Pages. On a phone, use "A
 ## USDA API key (optional)
 Search works out of the box with USDA's shared `DEMO_KEY` (about 30 searches an hour).
 For heavier use, get a free key at https://api.data.gov/signup and paste it into **Goals → Settings**.
+
+## Third-party code
+`js/vendor/` contains the [barcode-detector](https://github.com/Sec-ant/barcode-detector) and [zxing-wasm](https://github.com/Sec-ant/zxing-wasm) scanner (MIT), copied unmodified from npm. It's used in browsers without a built-in barcode scanner, such as Safari on iPhone.

@@ -573,28 +573,67 @@ function openCustomFood(meal, parent, prefill = "") {
 }
 
 // ===================== Barcode =====================
+const BARCODE_FORMATS = ["ean_13", "ean_8", "upc_a", "upc_e"];
+let detectorPromise;
+
+// Use the browser's built-in scanner when it has one (Chrome on Android/Mac),
+// otherwise load the bundled ZXing scanner (Safari/iPhone, Firefox, desktop Chrome).
+function getBarcodeDetector() {
+  detectorPromise ??= (async () => {
+    if ("BarcodeDetector" in window) {
+      try {
+        const supported = await window.BarcodeDetector.getSupportedFormats();
+        if (BARCODE_FORMATS.every((f) => supported.includes(f))) return new window.BarcodeDetector({ formats: BARCODE_FORMATS });
+      } catch (e) { /* fall back */ }
+    }
+    const mod = await import("./vendor/barcode-detector.js");
+    const wasmUrl = new URL("./vendor/zxing_reader.wasm", import.meta.url).href;
+    mod.setZXingModuleOverrides({ locateFile: (path, prefix) => (path.endsWith(".wasm") ? wasmUrl : prefix + path) });
+    return new mod.BarcodeDetector({ formats: BARCODE_FORMATS });
+  })();
+  detectorPromise.catch(() => { detectorPromise = undefined; });
+  return detectorPromise;
+}
+
 function openBarcode(meal, parent) {
-  const canScan = "BarcodeDetector" in window && navigator.mediaDevices?.getUserMedia;
+  const hasCamera = !!navigator.mediaDevices?.getUserMedia;
   let stream, scanning = false;
+  const stopCamera = () => {
+    scanning = false;
+    stream?.getTracks().forEach((t) => t.stop());
+    stream = null;
+  };
   const sheet = openSheet(`
-    ${sheetHeader("Barcode")}
-    ${canScan ? `<button class="primary-btn" id="bcCam">📷 Scan with camera</button><video id="bcVideo" playsinline muted hidden></video>` : `<p class="hint">Camera scanning isn't supported in this browser. Type the numbers under the barcode instead.</p>`}
+    ${sheetHeader("Scan barcode")}
+    ${hasCamera ? `
+      <div class="scanner" id="bcScanner">
+        <video id="bcVideo" playsinline muted autoplay></video>
+        <div class="scan-frame"><div class="scan-line"></div></div>
+        <div class="scan-status" id="bcStatus">Starting camera…</div>
+      </div>
+      <button class="ghost-btn scan-retry" id="bcCam" hidden>📷 Turn on camera</button>` : `
+      <p class="hint">This browser can't use the camera. Type the numbers under the barcode instead.</p>`}
+    <p class="hint center">Or type the numbers under the barcode:</p>
     <div class="form card-lite">
-      <label class="field"><span>Barcode number</span><input id="bcCode" type="text" inputmode="numeric" placeholder="e.g. 0123456789012"></label>
+      <label class="field"><span>Barcode</span><input id="bcCode" type="text" inputmode="numeric" placeholder="e.g. 0123456789012"></label>
     </div>
     <button class="primary-btn" id="bcLook">Look up</button>
     <div id="bcMsg" class="hint"></div>
-  `, { onClose: () => { scanning = false; stream?.getTracks().forEach((t) => t.stop()); } });
+  `, { onClose: stopCamera });
 
   const msg = $("#bcMsg", sheet);
+  const status = (t) => { const el = $("#bcStatus", sheet); if (el) el.textContent = t; };
+
   async function look(code) {
     code = code.replace(/\D/g, "");
     if (code.length < 6) return toast("Enter a valid barcode");
     msg.textContent = "Looking up " + code + "…";
     try {
-      const food = await lookupBarcode(code);
+      let food = await lookupBarcode(code);
+      // US UPC-A codes (12 digits) are often stored as EAN-13 with a leading 0.
+      if (!food && code.length === 12) food = await lookupBarcode("0" + code);
       if (!food) {
-        msg.innerHTML = `Not found in Open Food Facts. <button class="link-btn" id="bcCreate">Create it yourself</button>`;
+        msg.innerHTML = `Barcode ${esc(code)} isn't in Open Food Facts yet. <button class="link-btn" id="bcCreate">Create this food yourself</button>`;
         $("#bcCreate", sheet).onclick = () => { sheet._close(); openCustomFood(meal, parent); };
         return;
       }
@@ -607,35 +646,59 @@ function openBarcode(meal, parent) {
   }
   $("#bcLook", sheet).addEventListener("click", () => look($("#bcCode", sheet).value));
   $("#bcCode", sheet).addEventListener("keydown", (e) => { if (e.key === "Enter") look(e.target.value); });
+  $("#bcCode", sheet).addEventListener("focus", stopCamera);
 
-  $("#bcCam", sheet)?.addEventListener("click", async () => {
+  async function startCamera() {
     const video = $("#bcVideo", sheet);
+    const retry = $("#bcCam", sheet);
+    const scanner = $("#bcScanner", sheet);
+    retry.hidden = true;
+    scanner.hidden = false;
+    status("Starting camera…");
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+      const detectorP = getBarcodeDetector();
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      });
+      if (!sheet.isConnected) return stopCamera();
       video.srcObject = stream;
-      video.hidden = false;
-      await video.play();
-      const detector = new BarcodeDetector({ formats: ["ean_13", "ean_8", "upc_a", "upc_e"] });
+      await video.play().catch(() => {});
+      status("Loading scanner…");
+      const detector = await detectorP;
+      status("Point the camera at a barcode");
       scanning = true;
       const tick = async () => {
         if (!scanning) return;
         try {
-          const codes = await detector.detect(video);
-          if (codes.length) {
-            scanning = false;
-            stream.getTracks().forEach((t) => t.stop());
-            video.hidden = true;
-            $("#bcCode", sheet).value = codes[0].rawValue;
-            return look(codes[0].rawValue);
+          if (video.readyState >= 2) {
+            const codes = await detector.detect(video);
+            const hit = codes.find((c) => /^\d{6,14}$/.test(c.rawValue));
+            if (hit && scanning) {
+              stopCamera();
+              navigator.vibrate?.(80);
+              status("Found " + hit.rawValue);
+              $("#bcCode", sheet).value = hit.rawValue;
+              return look(hit.rawValue);
+            }
           }
         } catch (e) { /* keep trying */ }
-        requestAnimationFrame(tick);
+        setTimeout(tick, 120);
       };
       tick();
     } catch (e) {
-      toast("Couldn't open the camera");
+      console.warn("Barcode camera failed:", e);
+      stopCamera();
+      scanner.hidden = true;
+      retry.hidden = false;
+      const denied = e && (e.name === "NotAllowedError" || e.name === "SecurityError");
+      msg.innerHTML = denied
+        ? "Camera access was blocked. To allow it on iPhone: tap <b>aA</b> in Safari's address bar → <b>Website Settings</b> → <b>Camera: Allow</b>. On Android: tap the icon left of the web address → <b>Permissions</b> → <b>Camera</b>."
+        : "Couldn't start the camera. You can type the barcode number instead.";
     }
-  });
+  }
+  $("#bcCam", sheet)?.addEventListener("click", startCamera);
+  if (hasCamera) startCamera();
 }
 
 // ===================== Exercise =====================
