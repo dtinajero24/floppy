@@ -9,7 +9,11 @@ It's plain HTML/JS with nothing to install. Serve the folder with any static ser
 npx serve .        # or: python3 -m http.server
 ```
 
-Then open the printed address. It also works on GitHub Pages. On a phone, use "Add to Home Screen" to get an app icon.
+Then open the printed address. It also works on GitHub Pages.
+
+**Install on a phone:** open the site, then use Share → "Add to Home Screen" (iPhone) or ⋮ → "Install app" (Android). After the first visit it works with no internet: the built-in food list, your diary, water, weight and saved meals all work offline. Online food search, barcode lookups and sync wait for a connection.
+
+`sw.js` keeps the offline copy. It always tries the network first, so updates show up on their own. If you add a new file to the app, add it to the `FILES` list in `sw.js` too.
 
 ## Features
 - **Food search with auto-filled nutrition**, from three sources:

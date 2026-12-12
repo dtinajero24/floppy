@@ -316,3 +316,8 @@ main { max-width: 640px; margin: 0 auto; padding: 12px; }
 .steps a { color: var(--brand); font-weight: 600; }
 .sync-on { margin: 0; }
 code { background: var(--line); padding: 1px 5px; border-radius: 5px; font-size: 13px; }
+
+/* Offline banner & install */
+#offlineBar { position: sticky; top: 0; z-index: 4; background: #4a5565; color: #fff; text-align: center; font-size: 13px; font-weight: 600; padding: 6px 12px; }
+.topbar:not(.hidden) + #offlineBar { top: calc(env(safe-area-inset-top) + 56px); }
+.install-card .primary-btn { margin-top: 10px; }

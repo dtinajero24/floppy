@@ -1116,6 +1116,15 @@ function renderGoals() {
       <button class="primary-btn" id="useCalc"></button>
     </div>
 
+    ${isStandalone() ? "" : `<div class="card install-card">
+      <h3 class="card-title">📲 Put Floppy on your home screen</h3>
+      ${installPrompt ? `<p class="hint">Install it like an app. It opens full-screen and works without internet.</p><button class="primary-btn" id="installApp">Install app</button>`
+        : /iphone|ipad|ipod/i.test(navigator.userAgent)
+          ? `<ol class="steps"><li>In Safari, tap the <b>Share</b> button (square with an arrow ↑).</li><li>Scroll down and tap <b>Add to Home Screen</b>, then <b>Add</b>.</li><li>Open Floppy from the new icon. It works without internet.</li></ol>
+             <p class="hint">On iPhone, the home screen app keeps its own data, separate from Safari. Turn on sync in the app (same GitHub code) or use Export / Import backup to bring your log over.</p>`
+          : `<p class="hint">Open your browser menu (⋮) and choose <b>Install app</b> or <b>Add to Home screen</b>. It works without internet afterwards.</p>`}
+    </div>`}
+
     <div class="card">
       <h3 class="card-title">Settings</h3>
       <div class="form">
@@ -1194,6 +1203,9 @@ $("#view-goals").addEventListener("click", (e) => {
     save();
     renderAll();
     toast(`Goal set to ${state.goals.cal} cal`);
+  } else if (e.target.id === "installApp" && installPrompt) {
+    installPrompt.prompt();
+    installPrompt.userChoice.finally(() => { installPrompt = null; renderGoals(); });
   } else if (e.target.id === "syncConnect") {
     connectSync($("#syncToken").value.trim());
   } else if (e.target.id === "syncNow") {
@@ -1342,6 +1354,23 @@ document.addEventListener("visibilitychange", () => {
 });
 setInterval(() => { if (syncCfg && document.visibilityState === "visible") { if (!syncRunning) updateSyncBox(); } }, 30000);
 
+// ===================== Offline & install =====================
+let installPrompt = null;
+const isStandalone = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); installPrompt = e; renderGoals(); });
+window.addEventListener("appinstalled", () => { installPrompt = null; renderGoals(); toast("Installed! Open Floppy from your home screen."); });
+
+function updateOnline() {
+  $("#offlineBar").hidden = navigator.onLine;
+  if (navigator.onLine && syncCfg) runSync();
+}
+window.addEventListener("online", updateOnline);
+window.addEventListener("offline", updateOnline);
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch((e) => console.warn("Offline mode unavailable:", e)));
+}
+
 // ===================== Navigation =====================
 function showView(name) {
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
@@ -1363,7 +1392,8 @@ function renderAll() {
   renderGoals();
 }
 renderAll();
-if (syncCfg) runSync();
+$("#offlineBar").hidden = navigator.onLine;
+if (syncCfg && navigator.onLine) runSync();
 let resizeTimer;
 window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(renderProgress, 200); });
 
